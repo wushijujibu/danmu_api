@@ -19,26 +19,50 @@ jobs:
               uses: actions/checkout@v5
               with:
                 token: ${{ secrets.GITHUB_TOKEN }}
+                fetch-depth: 0
 
-            - name: Sync Upstream
-              uses: aormsby/Fork-Sync-With-Upstream-action@v3.4.3
-              with:
-                  target_repo_token: ${{ secrets.GITHUB_TOKEN }}
-                  upstream_sync_repo: huangxd-/danmu_api
-                  upstream_sync_branch: main
-                  target_sync_branch: main
-                  test_mode: false
-
-            - name: Check for new commits
-              if: success()
-              run: echo "Sync completed successfully"
-
-            - name: Check for Failure
-              if: failure()
+            # GITHUB_TOKEN 没有 workflows 权限，上游一旦改动 .github/workflows
+            # 就会同步失败。这里合并上游代码，但保留 fork 自己的 workflow 文件，
+            # 这样同步不会再被 workflow 变更卡住。
+            - name: Sync Upstream (keep fork workflows)
               run: |
-                  echo "[Error] Sync failed. This might be due to:"
-                  echo "1. Changes in the upstream workflow file"
-                  echo "2. Merge conflicts that need manual resolution"
-                  echo "3. Network issues"
-                  echo "Please check the logs and consider manual sync if needed."
-                  exit 1
+                  git config user.name "github-actions[bot]"
+                  git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+                  git remote add upstream https://github.com/huangxd-/danmu_api.git 2>/dev/null || git remote set-url upstream https://github.com/huangxd-/danmu_api.git
+                  git fetch upstream main
+
+                  if git merge-base --is-ancestor upstream/main HEAD; then
+                      echo "Already up to date with upstream."
+                      exit 0
+                  fi
+
+                  # 合并上游（不自动提交），冲突先留着下面处理
+                  git merge --no-commit --no-ff upstream/main || true
+
+                  # workflow 文件一律以 fork 现有版本为准：
+                  # 恢复被上游修改/删除的，删掉上游新增的
+                  git restore --source=HEAD --staged --worktree .github/workflows || true
+                  git diff --cached --name-only --diff-filter=A -- .github/workflows | while read -r f; do
+                      git rm -q --cached "$f" && rm -f "$f"
+                  done
+
+                  # workflow 之外还有未解决冲突才算真失败
+                  conflicts=$(git diff --name-only --diff-filter=U | grep -v '^\.github/workflows/' || true)
+                  if [ -n "$conflicts" ]; then
+                      echo "[Error] Merge conflicts outside .github/workflows:"
+                      echo "$conflicts"
+                      exit 1
+                  fi
+                  # 清掉 workflow 冲突的未合并状态（已按 fork 版本恢复）
+                  git diff --name-only --diff-filter=U -- .github/workflows | while read -r f; do
+                      git add "$f" 2>/dev/null || git rm -q --cached "$f" 2>/dev/null || true
+                  done
+
+                  git add -A
+                  if git diff --cached --quiet && [ -z "$(git rev-parse -q --verify MERGE_HEAD)" ]; then
+                      echo "Nothing to commit."
+                      exit 0
+                  fi
+                  git commit --no-edit -m "chore: sync with upstream (keep fork workflows)"
+                  git push origin HEAD:main
+                  echo "Sync completed successfully"
